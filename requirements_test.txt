@@ -1,5 +1,11 @@
 pytest-asyncio
+pytest
 pytest-cov
+mypy
+ruff
+types-defusedxml
+types-protobuf
+types-setuptools
 pylint
 flake8
 black

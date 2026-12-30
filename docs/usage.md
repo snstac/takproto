@@ -1,13 +1,55 @@
 
-The TAKProto Python module exports two functions:
+# Converting CoT XML and TAK Protocol v1
 
-1. `xml2proto()`: Convert CoT XML to TAK Protocol - Version 1 Protobuf.
-2. `parse_proto()`: Parse a TAK Protocol - Version 1 Protobuf into a Python object.
+Use `xml2proto()` to frame a CoT event and `proto2xml()` to recover it as
+an XML string. For an intermediate `TakMessage`, use `xml2message()` or
+`parse_proto()`, then `msg2proto()` or `msg2xml()`.
 
+```py
+import takproto
+
+xml = """<event version="2.0" type="a-f-G" uid="test" how="m-g"
+    time="2024-01-01T00:00:00Z" start="2024-01-01T00:00:00Z"
+    stale="2024-01-01T00:02:00Z">
+    <point lat="0" lon="0" hae="999999" ce="999999" le="999999"/>
+    <detail><contact callsign="HQ"/><remarks>On duty</remarks></detail>
+</event>"""
+frame = takproto.xml2proto(xml, takproto.TAKProtoVer.STREAM)
+message = takproto.parse_proto(frame)
+assert message.cotEvent.detail.contact.callsign == "HQ"
+assert message.cotEvent.detail.xmlDetail == "<remarks>On duty</remarks>"
+assert takproto.xml2message(takproto.proto2xml(frame)) == message
+```
+
+## Detail extensions
+
+Only complete, unique `contact`, `__group`, `precisionlocation`, `status`,
+`takv`, and `track` elements are promoted to v1 fields. Unknown children,
+repeated tags, additional attributes, and elements that cannot be mapped
+stay in `xmlDetail` as whole XML fragments. On receipt, a direct XML child
+takes precedence over the corresponding structured field.
+
+Round-tripping preserves element data, not original XML bytes. Structured
+children are appended after opaque children. Namespace prefixes, whitespace,
+numeric formatting, and timestamps can change; v1 stores UTC milliseconds.
+Control-only messages have no CoT XML representation.
+
+## Input limits and exceptions
+
+Pass one complete frame to `parse_proto()`, `parse_mesh()`, or `parse_stream()`
+as `bytes` or `bytearray`. Split TCP input into frames first. `parse_proto()`
+also recognizes CoT XML without an XML declaration.
+
+Handle `ValueError` for invalid or unknown headers, malformed protobuf,
+truncated or overlong lengths, trailing stream data, and invalid or forbidden
+XML. DTDs and entity declarations are not allowed. XML nesting is limited
+to 128 levels. The local `takproto.MAX_PAYLOAD_SIZE` limit is 1 MiB per
+protobuf payload (excluding framing) or XML document, measured in bytes.
 
 ## xml2proto()
 
-Given a `bytes` CoT XML message (or the path to an file containing a CoT XML message), `xml2proto()` returns a `bytearray` containing a TAK Protocol - Version 1 Protobuf.
+Given a CoT XML message as a `str`, `bytes`, or `bytearray`, `xml2proto()`
+returns a `bytearray` containing a TAK Protocol v1 frame.
 
 ### UDP Multicast (Mesh SA)
 
@@ -34,7 +76,9 @@ print(buf)
 By default, `xml2proto()` returns data as TAK Protocol - Version 1 Protobuf in Mesh SA format (UDP Multicast): 
 
 ```py
-bytearray(b'\xbf\x01\xbf\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00')
+bytearray(
+    b'\xbf\x01\xbf\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00'
+)
 ```
 
 ### TCP Unicast (TAK Server)
@@ -64,7 +108,9 @@ print(buf)
 Would return the CoT XML encoded as TAK Protocol - Version 1 Protobuf (Stream TCP Unicast format for TAK Server connections):
 
 ```py
-bytearray(b'\xbf\x9f\x02\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00')
+bytearray(
+    b'\xbf\x9f\x02\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00'
+)
 ```
 
 ## parse_proto()
@@ -74,9 +120,11 @@ Given a `bytearray` TAK Protocol - Version 1 Protobuf, `parse_proto()` returns a
 ```py linenums="1" hl_lines="5" title="decode_tak.py"
 import takproto
 
-pb = bytearray(b'\xbf\x01\xbf\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00')
+pb = bytearray(
+    b'\xbf\x01\xbf\x12\xff\x01\n\x0ba-f-G-E-V-C*$aa0b0312-b5cd-4c2c-bbbc-9c4c702162610\xa0\xa2\xc7\xb8\x82.8\xa0\xa2\xc7\xb8\x82.@\x98\xf5\xc8\xb8\x82.J\x03h-eQ3\x98T\xa7b\xfdE@Y}*~\xbe\xf3\x84P\xc0aW\\\x1c\x95\x9b\xc4:@i\x00\x00\x00\xe0\xcf\x12cAq\x00\x00\x00\xe0\xcf\x12cAz\x82\x01\x12$\n\x15192.168.1.10:4242:tcp\x12\x0bEliopoli HQ\x1a\x0c\n\x06Yellow\x12\x02HQ*\x02\x08d2F\n\x11LENOVO 20QV0007US\x12\nWinTAK-CIV\x1a\x19Microsoft Windows 10 Home"\n1.10.0.137:\x00'
+)
 
-cot = parse_proto(pb)
+cot = takproto.parse_proto(pb)
 ```
 
 This method of calling `parse_proto` would return an object containing the data from the Protobuf. 

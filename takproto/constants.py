@@ -31,6 +31,9 @@ DEFAULT_PROTO_HEADER = bytearray(b"\xbf")
 DEFAULT_MESH_HEADER = bytearray(b"\xbf\x01\xbf")
 DEFAULT_XML_HEADER = bytearray(b"<?xml")
 
+# Local resource limit, not a restriction of the v1 wire format.
+MAX_PAYLOAD_SIZE = 1024 * 1024
+
 W3C_XML_DATETIME: str = "%Y-%m-%dT%H:%M:%S.%fZ"
 ISO_8601_UTC: str = "%Y-%m-%dT%H:%M:%SZ"
 

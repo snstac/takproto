@@ -6,33 +6,25 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build:
-
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: [3.6, 3.7, 3.8, 3.9, "3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v2
+      uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-    - name: Install test requirements
-      run: |
-        make install_test_requirements
-    - name: Install package itself (editable)
-      run: |
-        make editable
-    - name: Lint with pylint
-      run: |
-        make pylint
-    - name: Lint with flake8
-      run: |
-        make flake8
-    - name: Test with pytest-cov
-      run: |
-        make test_cov
+    - run: python -m pip install -e '.[test]'
+    - run: ruff check .
+    - run: ruff format --check .
+    - run: mypy --strict .
+    - run: python -m pytest -ra --cov=takproto
