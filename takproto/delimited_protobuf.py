@@ -17,58 +17,71 @@
 
 """A read/write library for length-delimited protobuf messages"""
 
-from __future__ import absolute_import
-
 from typing import BinaryIO, Optional, Type, TypeVar
 
-from google.protobuf.internal.decoder import _DecodeVarint
-from google.protobuf.internal.encoder import _EncodeVarint
-from google.protobuf.message import Message
+from google.protobuf.message import DecodeError, Message
 
-T = TypeVar("YourProtoClass", bound=Message)
+from .constants import MAX_PAYLOAD_SIZE
+
+T = TypeVar("T", bound=Message)
 
 
-def _read_varint(stream: BinaryIO, offset: int = 0) -> int:
-    """Read a varint from the stream."""
-    if offset > 0:
+def check_size(size: int) -> None:
+    if not 0 < size <= MAX_PAYLOAD_SIZE:
+        raise ValueError(f"Payload size must be between 1 and {MAX_PAYLOAD_SIZE} bytes")
+
+
+def _read_varint(stream: BinaryIO, offset: int = 0) -> Optional[int]:
+    """Read one canonical TAK length, distinguishing clean EOF from truncation."""
+    if offset:
         stream.seek(offset)
-    buf: bytes = stream.read(1)
-    if buf == b"":
-        return 0  # reached EOF
-    while (buf[-1] & 0x80) >> 7 == 1:  # while the MSB is 1
-        new_byte = stream.read(1)
-        if new_byte == b"":
-            raise EOFError("unexpected EOF")
-        buf += new_byte
-    varint, _ = _DecodeVarint(buf, 0)
-    return varint
+    value = 0
+    for shift in range(0, 70, 7):
+        raw = stream.read(1)
+        if not raw:
+            if shift == 0:
+                return None
+            raise ValueError("Truncated length varint")
+        byte = raw[0]
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            if shift and not byte:
+                raise ValueError("Non-canonical length varint")
+            if value >= 1 << 63:
+                raise ValueError("Length varint overflow")
+            return value
+    raise ValueError("Length varint exceeds ten bytes")
 
 
-def read(stream: BinaryIO, proto_class_name: Type[T]) -> Optional[T]:
-    """
-    Read a single length-delimited message from the given stream.
-
-    Similar to:
-      * [`CodedInputStream`](https://github.com/protocolbuffers/protobuf/blob/master/src/google/protobuf/io/coded_stream.h#L66)
-      * [`parseDelimitedFrom()`](https://github.com/protocolbuffers/protobuf/blob/master/java/core/src/main/java/com/google/protobuf/Parser.java)
-    """
-    size = _read_varint(stream)
-    if size == 0:
-        return None
-    buf = stream.read(size)
+def decode(payload: bytes, proto_class_name: Type[T]) -> T:
+    """Decode a single bounded protobuf payload."""
+    check_size(len(payload))
     msg = proto_class_name()
-    msg.ParseFromString(buf)
+    try:
+        msg.ParseFromString(payload)
+    except (DecodeError, UnicodeError) as exc:
+        raise ValueError("Invalid protobuf payload") from exc
     return msg
 
 
-def write(stream: BinaryIO, msg: T):
-    """
-    Write a single length-delimited message to the given stream.
+def read(stream: BinaryIO, proto_class_name: Type[T]) -> Optional[T]:
+    """Read one delimited message, or None at a clean end of stream."""
+    size = _read_varint(stream)
+    if size is None:
+        return None
+    check_size(size)
+    payload = stream.read(size)
+    if len(payload) != size:
+        raise ValueError("Truncated protobuf payload")
+    return decode(payload, proto_class_name)
 
-    Similar to:
-      * [`CodedOutputStream`](https://github.com/protocolbuffers/protobuf/blob/master/src/google/protobuf/io/coded_stream.h#L47)
-      * [`MessageLite#writeDelimitedTo`](https://github.com/protocolbuffers/protobuf/blob/master/java/core/src/main/java/com/google/protobuf/MessageLite.java#L126)
-    """
-    assert stream is not None
-    _EncodeVarint(stream.write, msg.ByteSize())
+
+def write(stream: BinaryIO, msg: T) -> None:
+    """Write a size-prefixed message without relying on protobuf private APIs."""
+    size = msg.ByteSize()
+    check_size(size)
+    while size >= 0x80:
+        stream.write(bytes([(size & 0x7F) | 0x80]))
+        size >>= 7
+    stream.write(bytes([size]))
     stream.write(msg.SerializeToString())

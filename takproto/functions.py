@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# constants.py from https://github.com/snstac/takproto
+# functions.py from https://github.com/snstac/takproto
 #
 # Copyright Sensors & Signals LLC https://www.snstac.com
 # Copyright 2020 Delta Bravo-15 <deltabravo15ga@gmail.com>
@@ -26,213 +26,170 @@
 
 """TAKProto Functions for manipulating TAK Protocol Version 1 messages."""
 
+import math
 import re
 import xml.etree.ElementTree as ET
-
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
-from typing import Optional
+from typing import Optional, Union
 
-import takproto.delimited_protobuf as dpb
-from takproto.constants import (
-    ISO_8601_UTC,
-    W3C_XML_DATETIME,
+from . import delimited_protobuf as dpb
+from ._xml import XMLInput, decode_detail, encode_detail, parse_xml
+from .constants import (
     DEFAULT_MESH_HEADER,
     DEFAULT_PROTO_HEADER,
-    DEFAULT_XML_HEADER,
+    ISO_8601_UTC,
+    MAX_PAYLOAD_SIZE,
+    W3C_XML_DATETIME,
     TAKProtoVer,
 )
-from takproto.proto import TakMessage
+from .proto import TakMessage
+
+Frame = Union[bytes, bytearray]
+_EPOCH = datetime(1970, 1, 1)
+_EVENT_FIELDS = ("type", "access", "qos", "opex", "uid", "how")
+_TIME_FIELDS = (("time", "sendTime"), ("start", "startTime"), ("stale", "staleTime"))
+_POINT_FIELDS = ("lat", "lon", "hae", "ce", "le")
 
 
-def parse_proto(msg: bytearray) -> Optional[TakMessage]:
-    """Parse TAK Protocol Version 1 Mesh & Stream message."""
-    parsed = None
-    if msg[:3] == DEFAULT_MESH_HEADER:
-        parsed = parse_mesh(msg)
-    elif msg[0] in DEFAULT_PROTO_HEADER:
-        parsed = parse_stream(msg)
-    elif msg[:5] == DEFAULT_XML_HEADER:
-        parsed = xml2message(msg)
-    return parsed
+def parse_proto(msg: Frame) -> TakMessage:
+    """Decode exactly one v1 mesh/stream frame or a CoT XML document."""
+    if msg.startswith(DEFAULT_MESH_HEADER):
+        return parse_mesh(msg)
+    if msg.startswith(DEFAULT_PROTO_HEADER):
+        return parse_stream(msg)
+    dpb.check_size(len(msg))
+    if msg.lstrip().startswith((b"<", b"\xef\xbb\xbf")):
+        return xml2message(msg)
+    raise ValueError("Unrecognized TAK frame header")
 
 
-def parse_mesh(msg):
-    """Parse TAK Protocol Version 1 Mesh message."""
-    msg = msg[3:]
-    protobuf = TakMessage()
-    protobuf.ParseFromString(bytes(msg))
-    return protobuf
-
-
-def parse_stream(msg) -> TakMessage:
-    """Parse TAK Protocol Version 1 Stream message."""
-    bio = BytesIO(msg[1:])
-    msg = dpb.read(bio, TakMessage)
+def _validate(msg: TakMessage) -> TakMessage:
+    if not (msg.HasField("cotEvent") or msg.HasField("takControl")):
+        raise ValueError("Expected a TAK event or control message")
+    fragment = msg.cotEvent.detail.xmlDetail
+    if fragment:
+        parse_xml(fragment, fragment=True)
     return msg
 
 
+def parse_mesh(msg: Frame) -> TakMessage:
+    """Parse one datagram with a v1 mesh header."""
+    if not msg.startswith(DEFAULT_MESH_HEADER):
+        raise ValueError("Invalid v1 mesh header")
+    start = len(DEFAULT_MESH_HEADER)
+    dpb.check_size(len(msg) - start)
+    return _validate(dpb.decode(bytes(msg[start:]), TakMessage))
+
+
+def parse_stream(msg: Frame) -> TakMessage:
+    """Parse one complete, length-delimited v1 stream frame."""
+    if not msg.startswith(DEFAULT_PROTO_HEADER):
+        raise ValueError("Invalid stream header")
+    if len(msg) > MAX_PAYLOAD_SIZE + 11:  # magic byte and at most ten varint bytes
+        raise ValueError("Stream frame too large")
+    stream = BytesIO(msg[1:])
+    message = dpb.read(stream, TakMessage)
+    if message is None:
+        raise ValueError("Missing stream length")
+    if stream.read(1):
+        raise ValueError("Trailing bytes after stream frame")
+    return _validate(message)
+
+
 def format_time(time: str) -> int:
-    """Format timestamp as microseconds."""
+    """Convert UTC CoT time to integer milliseconds, truncating sub-ms digits."""
+    pattern = W3C_XML_DATETIME if "." in time else ISO_8601_UTC
+    timestamp = datetime.strptime(time, pattern)
+    return (timestamp - _EPOCH) // timedelta(milliseconds=1)
+
+
+def _xml_time(milliseconds: int) -> str:
     try:
-        s_time = datetime.strptime(time + "+0000", ISO_8601_UTC + "%z")
-    except ValueError:
-        s_time = datetime.strptime(time + "+0000", W3C_XML_DATETIME + "%z")
-    return int(s_time.timestamp() * 1000)
+        timestamp = _EPOCH + timedelta(milliseconds=milliseconds)
+    except OverflowError as exc:
+        raise ValueError("CoT timestamp out of range") from exc
+    return timestamp.isoformat(timespec="milliseconds") + "Z"
 
 
-def xml2message(
-    xml: bytearray,
-) -> (
-    TakMessage
-):  # NOQA pylint: disable=too-many-locals,too-many-branches,too-many-statements
-    """Convert plain XML CoT to Protobuf."""
-    event = ET.fromstring(xml)
-    tak_message = TakMessage()
-    tak_control = tak_message.takControl
-    new_event = tak_message.cotEvent
+def xml2message(xml: XMLInput) -> TakMessage:
+    """Convert CoT XML to a v1 message, retaining unsupported detail as XML."""
+    event = parse_xml(xml)
+    if event.tag != "event":
+        raise ValueError("Expected a CoT event")
+    msg = TakMessage()
+    cot = msg.cotEvent
+    cot.SetInParent()
+    for key in _EVENT_FIELDS:
+        if key in event.attrib:
+            setattr(cot, key, event.attrib[key])
+    if cot.uid.startswith("GeoChat."):
+        msg.takControl.contactUid = cot.uid.split(".", 2)[1]
+    for key, field in _TIME_FIELDS:
+        if key in event.attrib:
+            setattr(cot, field, format_time(event.attrib[key]))
 
-    # If this is a GeoChat message, extract the sender's UID from the event UID and
-    # place it in takControl.contactUid
-    uid = event.get("uid")
-    if uid and "GeoChat." in uid:
-        tak_control.contactUid = uid.split(".")[1]
-
-    base_attribs = ["type", "access", "qos", "opex", "uid", "how"]
-    for attrib in base_attribs:
-        val = event.get(attrib)
-        if val:
-            setattr(new_event, attrib, val)
-
-    # TAK protobuf times are expressed as miliseconds since 1970-01-01 00:00:00 UTC
-    # Convert time, start, and stale, from ISO time format to miliseconds since epoch
-    time_attribs = ["time", "start", "stale"]
-    for attrib in time_attribs:
-        val = event.get(attrib)
-        if val:
-            if attrib == "time":
-                attrib = "send"
-            setattr(new_event, f"{attrib}Time", format_time(val))
-
-    # If the event element includes a point child, write the attributes
     point = event.find("point")
     if point is not None:
-        attribs = ["lat", "lon", "hae", "ce", "le"]
-        for attrib in attribs:
-            val = point.get(attrib)
-            if val:
-                setattr(new_event, attrib, float(val))
+        for key in _POINT_FIELDS:
+            if key in point.attrib:
+                value = float(point.attrib[key])
+                if not math.isfinite(value):
+                    raise ValueError(f"Non-finite CoT point {key}")
+                setattr(cot, key, value)
 
-    detail = event.find("detail")
-    if detail is not None:
-        # If the XML includes a <detail> element, create new_event.detail
-        new_detail = new_event.detail
-
-        # The new_event.detail field of a TAK protobuf is structured differently
-        # from CoT XML. new_event.detail may only contain xmlDetail, contact,
-        # __group, precisionlocation, status, takv, and track. xmlDetail should
-        # contain an XML string with any data that does not adhere to the other
-        # strongly-typed fields. See more information about each field below.
-
-        # If this is a GeoChat message, write the contents of <detail> in xmlDetail.
-        if uid and "GeoChat." in uid:
-            pattern = "<detail>(.*?)</detail>"
-            target = ET.tostring(detail).decode("utf-8")
-            re_search = re.search(pattern, target)
-            if re_search:
-                xmldetailstr = re_search.group(1)
-                new_detail.xmlDetail = xmldetailstr
-        else:
-            # Add unknown elements to xmlDetail field.
-            known_elem = [
-                "contact",
-                "__group",
-                "precisionlocation",
-                "status",
-                "takv",
-                "track",
-            ]
-            for elem in detail.iterfind("*"):
-                if elem.tag not in known_elem:
-                    new_detail.xmlDetail += ET.tostring(elem).strip().decode()
-
-        contact = detail.find("contact")
-        if contact is not None:
-            attribs = ["endpoint", "callsign"]
-            for attrib in attribs:
-                attrib_val = contact.get(attrib)
-                if attrib_val:
-                    setattr(new_detail.contact, attrib, attrib_val)
-
-        group = detail.find("__group")  # pylint: disable=protected-access
-        if group is not None:
-            attribs = ["name", "role"]
-            for attrib in attribs:
-                attrib_val = group.get(attrib)
-                if attrib_val:
-                    setattr(new_detail.group, attrib, attrib_val)
-
-        prec_loc = detail.find("precisionlocation")
-        if prec_loc is not None:
-            attribs = ["geopointsrc", "altsrc"]
-            for attrib in attribs:
-                attrib_val = prec_loc.get(attrib)
-                if attrib_val:
-                    setattr(new_detail.precisionLocation, attrib, attrib_val)
-
-        status = detail.find("status")
-        if status is not None:
-            battery = status.get("battery")
-            if battery:
-                new_detail.status.battery = int(battery)
-
-        takv = detail.find("takv")
-        if takv is not None:
-            attribs = ["device", "platform", "os", "version"]
-            for attrib in attribs:
-                attrib_val = takv.get(attrib)
-                if attrib_val:
-                    setattr(new_detail.takv, attrib, attrib_val)
-
-        # The fields in track are double-precision floating-point numbers.
-        # We can use Python's native float, since that is actually 64-bit
-        # floating-point.
-        track = detail.find("track")
-        if track is not None:
-            attribs = ["speed", "course"]
-            for attrib in attribs:
-                attrib_val = track.get(attrib)
-                if attrib_val:
-                    setattr(new_detail.track, attrib, float(attrib_val))
-
-    return tak_message
+    details = event.findall("detail")
+    if len(details) > 1:
+        raise ValueError("Expected at most one CoT detail container")
+    if details:
+        encode_detail(details[0], cot.detail)
+    return msg
 
 
-def xml2proto(xml: str, protover: Optional[TAKProtoVer] = None):
-    """Convert TAK XML COT to TAK Protobuf COT."""
-    tak_message = xml2message(xml)
-    output = msg2proto(tak_message, protover)
-    return output
+def msg2xml(msg: TakMessage) -> str:
+    """Render a CoT event, merging its structured fields and opaque XML."""
+    if not msg.HasField("cotEvent"):
+        raise ValueError("Control-only message has no CoT event")
+    cot = msg.cotEvent
+    event = ET.Element("event", version="2.0")
+    for key in _EVENT_FIELDS:
+        value = getattr(cot, key)
+        if value:
+            event.set(key, value)
+    for key, field in _TIME_FIELDS:
+        event.set(key, _xml_time(getattr(cot, field)))
+    point = ET.SubElement(event, "point")
+    for key in _POINT_FIELDS:
+        coordinate = getattr(cot, key)
+        if not math.isfinite(coordinate):
+            raise ValueError(f"Non-finite CoT point {key}")
+        point.set(key, str(coordinate))
+    if cot.HasField("detail"):
+        event.append(decode_detail(cot.detail))
+    xml = ET.tostring(event, encoding="unicode")
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", xml):
+        raise ValueError("Invalid XML character in protobuf message")
+    dpb.check_size(len(xml.encode("utf-8")))
+    return xml
 
 
-def msg2proto(msg, protover: Optional[TAKProtoVer] = None) -> bytearray:
-    """Convert a TakMessage into a TAK Protocol Version 1 protobuf."""
-    protover = protover or TAKProtoVer.MESH
+def proto2xml(msg: Frame) -> str:
+    """Convert a v1 mesh or stream frame to CoT XML."""
+    return msg2xml(parse_proto(msg))
 
-    output_ba = bytearray()
-    header_ba = bytearray()
-    proto_ba = bytearray()
 
-    if protover == TAKProtoVer.MESH:
-        header_ba = DEFAULT_MESH_HEADER
-        proto_ba = bytearray(msg.SerializeToString())
-    elif protover == TAKProtoVer.STREAM:
-        header_ba = DEFAULT_PROTO_HEADER
-        output_io = BytesIO()
-        dpb.write(output_io, msg)
-        proto_ba = bytearray(output_io.getvalue())
-    else:
-        raise ValueError(f"Unsupported TAKProtoVer: {protover}")
+def xml2proto(xml: XMLInput, protover: Optional[TAKProtoVer] = None) -> bytearray:
+    """Convert CoT XML to a framed v1 protobuf."""
+    return msg2proto(xml2message(xml), protover)
 
-    output_ba = header_ba + proto_ba
-    return output_ba
+
+def msg2proto(msg: TakMessage, protover: Optional[TAKProtoVer] = None) -> bytearray:
+    """Frame a v1 message, using mesh by default."""
+    if protover is None or protover == TAKProtoVer.MESH:
+        dpb.check_size(msg.ByteSize())
+        return DEFAULT_MESH_HEADER + msg.SerializeToString()
+    if protover == TAKProtoVer.STREAM:
+        stream = BytesIO()
+        dpb.write(stream, msg)
+        return DEFAULT_PROTO_HEADER + stream.getvalue()
+    raise ValueError(f"Unsupported TAKProtoVer: {protover}")

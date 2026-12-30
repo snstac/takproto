@@ -27,17 +27,29 @@
 
 __version__ = "3.0.1"
 
-# COMPAT Python 3.6 import work-around.
-try:
-    from .functions import (  # NOQA
-        xml2proto,
-        parse_proto,
-        parse_mesh,
-        parse_stream,
-        format_time,
-    )
-    from .constants import TAKProtoVer  # NOQA
-except ImportError as exc:
-    import warnings
+from .constants import MAX_PAYLOAD_SIZE, TAKProtoVer
+from .functions import (
+    format_time,
+    msg2proto,
+    msg2xml,
+    parse_mesh,
+    parse_proto,
+    parse_stream,
+    proto2xml,
+    xml2message,
+    xml2proto,
+)
 
-    warnings.warn(f"COMPAT Python 3.6. Ignoring Exception: {str(exc)}")
+__all__ = [
+    "MAX_PAYLOAD_SIZE",
+    "TAKProtoVer",
+    "format_time",
+    "msg2proto",
+    "msg2xml",
+    "parse_mesh",
+    "parse_proto",
+    "parse_stream",
+    "proto2xml",
+    "xml2message",
+    "xml2proto",
+]
